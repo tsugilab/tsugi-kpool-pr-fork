@@ -16,7 +16,7 @@ A Python package that wraps PyTorch distributed and PEFT to implement, at LoRA a
 3. **Buffer-convergence aggregation**. Triggers aggregation when buffer-variance falls below a threshold instead of on iteration count.
 4. **Phase-correction sideband**. Low-bandwidth TCP channel between training nodes carrying drift telemetry, parallel to (not displacing) the NCCL gradient data plane.
 
-**How communication is actually skipped.** The variance trigger runs after each backward pass and decides HOLD or FIRE per adapter (on HOLD it zeros the local adapter gradient, so the optimizer step is a no-op for that adapter). The reduce-scatter itself is skipped *predictively on the next step*: when all currently active adapters most recently HELD, the next forward/backward runs under `no_sync()`. So this is a two-stage design (post-backward HOLD/FIRE, then next-step gated communication), not a same-step "variance fell below the threshold, therefore skip now" rule.
+**How communication is actually skipped.** The variance trigger runs after each backward pass and decides HOLD or FIRE per adapter (on HOLD it zeros the local adapter gradient, so the optimizer step is a no-op for that adapter). The reduce-scatter itself is skipped *predictively on the next step*: when all currently active adapters most recently HELD, the next forward/backward runs under `no_sync()` (`pre_forward_step` arms this gate). So this is a two-stage design (post-backward HOLD/FIRE, then next-step gated communication), not a same-step "variance fell below the threshold, therefore skip now" rule.
 
 The public API stays close to `peft.LoraConfig` + `accelerate.Accelerator` so adoption friction is minimal.
 
@@ -53,7 +53,7 @@ and is **not** a `peft.PeftConfig`, so pass a real `LoraConfig` to
 
 ```python
 from tsugi_kpool import (
-    KPoolLoraConfig, plesio_init, apply_kpool_step, post_backward_step,
+    KPoolLoraConfig, plesio_init, apply_kpool_step, pre_forward_step, post_backward_step,
 )
 from transformers import AutoModelForCausalLM
 from peft import LoraConfig, get_peft_model
@@ -81,8 +81,9 @@ plesio_init(model, config)   # starts the sideband + aggregator
 # (see docs/architecture.md).
 
 # Per training step:
-#   active = apply_kpool_step(model, step=step)   # select K adapters
-#   ... forward / loss / backward ...
+#   active = apply_kpool_step(model, step=step)              # select K adapters
+#   with pre_forward_step(model, step=step, active=active):  # arm no_sync() gate
+#       ... forward / loss / backward ...
 #   post_backward_step(model, step=step, active=active)
 ```
 

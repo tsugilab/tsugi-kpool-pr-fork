@@ -22,6 +22,7 @@ import torch.nn as nn
 from tsugi_kpool.aggregator import AggregationDecision
 from tsugi_kpool.config import KPoolLoraConfig
 from tsugi_kpool.runtime import (
+    apply_kpool_step,
     get_runtime,
     plesio_init,
     plesio_shutdown,
@@ -246,5 +247,58 @@ def test_non_gated_post_backward_uses_variance_trigger(toy_cfg: KPoolLoraConfig)
         # the reason must NOT be "gated_predict_hold".
         for d in decisions:
             assert d.reason != "gated_predict_hold"
+    finally:
+        plesio_shutdown(model)
+
+
+def test_documented_loop_arms_gate_after_all_hold() -> None:
+    """The documented loop (apply_kpool_step -> pre_forward_step ->
+    forward+backward -> post_backward_step) arms no_sync on the step
+    following an all-HOLD result, verifying the two-stage design end-to-end
+    without manually seeding last_decisions.
+    """
+    cfg = KPoolLoraConfig(
+        n_adapters=2,
+        k_active=2,
+        routing_strategy="round_robin",
+        sideband_enabled=False,
+        aggregation_mode="buffer_convergence",
+        buffer_capacity=4,
+        buffer_convergence_eps=1e-20,  # very strict: any variance -> HOLD
+        max_drift_ms=1_000_000,
+    )
+    model = _SyncableToyLoRA(dim=8, n_adapters=2)
+    # Nonzero init so backward produces nonzero gradients and
+    # variance(gradA, gradB) >> 1e-20, guaranteeing HOLD at step 0.
+    torch.manual_seed(42)
+    for i in range(2):
+        mod = getattr(model, f"adapter_{i}")
+        nn.init.normal_(mod.A)
+        nn.init.normal_(mod.B)
+    plesio_init(model, cfg)
+    try:
+        # Step 0: no prior decisions -> nullcontext; run forward+backward.
+        active_0 = apply_kpool_step(model, step=0)
+        ctx_0 = pre_forward_step(model, step=0, active=active_0)
+        assert isinstance(ctx_0, contextlib.nullcontext)
+        x = torch.randn(2, 8)
+        with ctx_0:
+            y = model(x)
+            y.sum().backward()
+        decisions_0 = post_backward_step(model, step=0, active=active_0)
+        # Variance across gradA and gradB >> 1e-20 -> HOLD for all adapters.
+        assert all(not d.fired for d in decisions_0), [
+            (d.adapter_idx, d.reason, d.variance) for d in decisions_0
+        ]
+
+        # Step 1: both active adapters held -> gate arms, no_sync() returned.
+        active_1 = apply_kpool_step(model, step=1)
+        ctx_1 = pre_forward_step(model, step=1, active=active_1)
+        runtime = get_runtime(model)
+        assert runtime.gated_step_active is True
+        assert not isinstance(ctx_1, contextlib.nullcontext)
+        with ctx_1:
+            pass
+        assert model.no_sync_entered_count == 1
     finally:
         plesio_shutdown(model)

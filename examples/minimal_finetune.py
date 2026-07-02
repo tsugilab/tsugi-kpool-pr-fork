@@ -8,8 +8,10 @@ tiny model (~5 MB) from the Hugging Face Hub.
     pip install "tsugi-kpool[dev]"   # transformers + peft come with the extras
     python examples/minimal_finetune.py
 
-Expected output: per-step lines showing the K active adapters and their
-HOLD / FIRE decisions, then a FIRE/HOLD tally.
+Expected output: per-step lines showing the K active adapters, their
+HOLD / FIRE decisions, the loss, and sync status (sync=on for this CPU
+demo; sync=skipped would appear when all active adapters previously held
+under FSDP no_sync()), then a FIRE/HOLD tally.
 """
 from __future__ import annotations
 
@@ -26,6 +28,7 @@ def main() -> None:
         plesio_init,
         plesio_shutdown,
         post_backward_step,
+        pre_forward_step,
     )
 
     model_name = "sshleifer/tiny-gpt2"
@@ -63,23 +66,26 @@ def main() -> None:
         torch.manual_seed(0)
         for step in range(5):
             active = apply_kpool_step(model, step=step)   # selects K adapters
+            ctx = pre_forward_step(model, step=step, active=active)
+            gated = get_runtime(model).gated_step_active
             inputs = tokenizer(
                 "the quick brown fox jumps over the lazy dog",
                 return_tensors="pt",
                 padding=True,
             )
-            out = model(
-                input_ids=inputs["input_ids"],
-                attention_mask=inputs["attention_mask"],
-                labels=inputs["input_ids"],
-            )
-            out.loss.backward()
+            with ctx:
+                out = model(
+                    input_ids=inputs["input_ids"],
+                    attention_mask=inputs["attention_mask"],
+                    labels=inputs["input_ids"],
+                )
+                out.loss.backward()
             decisions = post_backward_step(model, step=step, active=active)
             fired = [d.adapter_idx for d in decisions if d.fired]
             held = [d.adapter_idx for d in decisions if not d.fired]
             print(
                 f"step {step}: active={active} FIRE={fired} HOLD={held} "
-                f"loss={out.loss.item():.4f}"
+                f"loss={out.loss.item():.4f} sync={'skipped' if gated else 'on'}"
             )
             # clear grads between steps (this demo does not run an optimizer)
             for _, p in model.named_parameters():
